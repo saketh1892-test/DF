@@ -98,6 +98,7 @@ function senderNumber(msg) {
   return String(raw).split('@')[0].replace(/\D/g, '');
 }
 const AGENT_TAG = (process.env.AGENT_TAG || 'chicha').replace(/^@/, '');
+const LINK_METHOD = (process.env.LINK_METHOD || 'qr').toLowerCase(); // qr | code
 function isTagged(msg, text) {
   if (new RegExp(`@${AGENT_TAG}`, 'i').test(text) || /@agent/i.test(text)) return true;
   const ctx = msg.message?.extendedTextMessage?.contextInfo;
@@ -134,6 +135,21 @@ async function start() {
     syncFullHistory: false,
   });
   sock.ev.on('creds.update', saveCreds);
+
+  // Pairing-code login — no QR scanning needed.
+  // Set LINK_METHOD=code in Railway, then enter the 8-digit code in
+  // WhatsApp Business > Settings > Linked Devices > Link a Device >
+  // "Link with phone number instead". The code is printed once per start.
+  if (LINK_METHOD === 'code' && !state.creds.registered) {
+    try {
+      const code = await sock.requestPairingCode(BOT_NUMBER);
+      console.log('\n=== CHICHA PAIRING CODE (enter in WhatsApp Business, Link with phone number) ===');
+      console.log(`Pairing code for +${BOT_NUMBER}: ${code}`);
+      console.log('================================================================================\n');
+    } catch (e) {
+      console.log('Pairing code request failed, falling back to QR:', e.message);
+    }
+  }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
     if (qr) {

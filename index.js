@@ -253,7 +253,7 @@ async function start() {
         console.log(`\nClean QR is on the web page — open https://${PUBLIC_DOMAIN || '<your-railway-domain>'}/qr and scan it with WhatsApp Business (bot +1 470 269 4520).\n`);
       }
     }
-    if (connection === 'open') { connectAttempts = 0; isConnected = true; currentQR = null; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for @chicha questions in the group.'); }
+    if (connection === 'open') { connectAttempts = 0; isConnected = true; currentQR = null; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for Saketh and Shashi to chat - no @ needed.'); }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
@@ -265,21 +265,29 @@ async function start() {
     }
   });
 
+  // CHAT MODE (2026-12-11, Saketh's choice): Chicha acts like a chat, not
+  // a tag-only command box. No @chicha needed.
+  // - 1:1 DM with Saketh/Shashi: reply like a chat.
+  // - Group with Saketh/Shashi: reply to their messages, tagged or not.
+  // - Everyone else: ignored, in DMs and in groups.
+  // - If TEST_GROUP_JID is set, only that group gets group replies.
   sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const msg of messages || []) {
       try {
         if (!msg.message || msg.key.fromMe) continue;
         const remoteJid = msg.key.remoteJid || '';
-        if (!remoteJid.endsWith('@g.us')) continue; // group only
-        if (TEST_GROUP_JID && remoteJid !== TEST_GROUP_JID) continue;
-        const from = senderNumber(msg);
+        const isGroup = remoteJid.endsWith('@g.us');
+        if (!isGroup && !remoteJid.endsWith('@s.whatsapp.net') && !remoteJid.endsWith('@lid')) continue;
+        if (isGroup && TEST_GROUP_JID && remoteJid !== TEST_GROUP_JID) continue;
+        const from = isGroup ? senderNumber(msg) : String(remoteJid).split('@')[0].replace(/\D/g, '');
         const text = messageText(msg);
-        // Debug: log EVERY group message, so a silent drop is visible in Railway logs.
-        console.log(`Group msg in ${remoteJid} from ${from} (candidates: ${senderCandidates(msg).join(',')}) admin=${isAdminSender(msg)} tagged=${text ? isTagged(msg, text) : false} text="${(text || '').slice(0, 80)}"`);
-        if (!isAdminSender(msg)) continue; // Saketh + Shashi only
-        if (!text || !isTagged(msg, text)) continue; // tag-only
-        const question = text.replace(new RegExp(`@${AGENT_TAG}`, 'gi'), '').replace(/@agent/gi, '').trim() || 'How many orders today?';
-        console.log(`@chicha question from +${from} in ${remoteJid}: ${question}`);
+        // Debug: log EVERY message, so a silent drop is visible in Railway logs.
+        console.log(`Msg in ${remoteJid} from ${from} (candidates: ${senderCandidates(msg).join(',')}) admin=${isAdminSender(msg) || ADMIN_JIDS.has(`${from}@s.whatsapp.net`)} text="${(text || '').slice(0, 80)}"`);
+        const isAdmin = isAdminSender(msg) || ADMIN_JIDS.has(`${from}@s.whatsapp.net`);
+        if (!isAdmin) continue; // Saketh + Shashi only
+        if (!text) continue;
+        const question = text.replace(new RegExp(`@${AGENT_TAG}`, 'gi'), '').replace(/@agent/gi, '').replace(/@My Chicha/gi, '').trim() || 'How many orders today?';
+        console.log(`Chicha chat from +${from} in ${remoteJid}: ${question}`);
 
         let extra = '';
         if (/last 30|30 min/i.test(question)) {

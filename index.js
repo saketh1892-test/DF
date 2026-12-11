@@ -100,7 +100,9 @@ function senderNumber(msg) {
 const AGENT_TAG = (process.env.AGENT_TAG || 'chicha').replace(/^@/, '');
 const LINK_METHOD = (process.env.LINK_METHOD || 'qr').toLowerCase(); // qr | code
 function isTagged(msg, text) {
-  if (new RegExp(`@${AGENT_TAG}`, 'i').test(text) || /@agent/i.test(text)) return true;
+  // Match @chicha, @My Chicha (contact name), or a plain "chicha" mention.
+  // The old check only matched exactly "@chicha", so "@My Chicha" was ignored.
+  if (/chicha/i.test(text) || /@agent/i.test(text)) return true;
   const ctx = msg.message?.extendedTextMessage?.contextInfo;
   const mentioned = (ctx?.mentionedJid || []).map((j) => String(j).split('@')[0]);
   return mentioned.includes(BOT_NUMBER) || mentioned.includes(`91${BOT_NUMBER}`) || false;
@@ -111,6 +113,17 @@ function isInWindowIST() {
 }
 
 let connectAttempts = 0;
+
+// ---- Auth state: loaded ONCE, shared across reconnects ----
+// Also see the creds.update fix below: saveCreds was missing entirely,
+// so pairing success was never written to disk.
+let sharedAuth = null;
+async function getAuth() {
+  if (sharedAuth) return sharedAuth;
+  const { useMultiFileAuthState } = require('@whiskeysockets/baileys');
+  sharedAuth = await useMultiFileAuthState(AUTH_DIR);
+  return sharedAuth;
+}
 
 // ---- QR web page: a clean, scannable QR image at /qr ----
 // Created ONCE at module level, never inside start().
@@ -162,8 +175,9 @@ async function start() {
   const qrcode = require('qrcode-terminal');
   const { last30Mins } = require('./phonepe');
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { state, saveCreds } = await getAuth();
   isRegistered = Boolean(state.creds.registered);
+  console.log('Auth state at start: registered =', isRegistered, '| auth files in', AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
   console.log('Precious Pick Agent starting...');
   console.log('Bot number:', `+${BOT_NUMBER}`);
@@ -179,6 +193,9 @@ async function start() {
     browser: ['Chicha', 'Chrome', '1.0'],
     syncFullHistory: false,
   });
+  // CRITICAL: save auth creds to disk on every update. Without this line
+  // a successful QR scan is lost on restart and the bot asks for a new QR.
+  sock.ev.on('creds.update', () => { isRegistered = Boolean(state.creds.registered); console.log('Creds updated — registered =', isRegistered); saveCreds(); });
 
   // Pairing-code login — no QR scanning needed.
   // Set LINK_METHOD=code in Railway, then enter the 8-digit code in
@@ -225,7 +242,10 @@ async function start() {
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
       console.log('Connection closed.', loggedOut ? 'Logged out — delete auth_info_baileys and scan again.' : `Reconnecting (code ${code})...`);
-      if (!loggedOut) setTimeout(start, 5000); else process.exit(1);
+      if (loggedOut) { process.exit(1); return; }
+      isConnected = false;
+      try { sock.end(); } catch {}
+      setTimeout(start, 5000);
     }
   });
 

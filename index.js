@@ -139,22 +139,36 @@ async function start() {
   // Pairing-code login — no QR scanning needed.
   // Set LINK_METHOD=code in Railway, then enter the 8-digit code in
   // WhatsApp Business > Settings > Linked Devices > Link a Device >
-  // "Link with phone number instead". The code is printed once per start.
-  if (LINK_METHOD === 'code' && !state.creds.registered) {
+  // "Link with phone number instead".
+  // IMPORTANT: requestPairingCode must run AFTER the socket is connected
+  // to WhatsApp (first QR event). Asking for it right after makeWASocket
+  // fails with "Connection Closed" — that was the bug in the first version.
+  let pairingRequested = false;
+  async function requestPairingCodeOnce() {
+    if (pairingRequested || state.creds.registered) return;
+    pairingRequested = true;
+    await new Promise((r) => setTimeout(r, 2000));
     try {
       const code = await sock.requestPairingCode(BOT_NUMBER);
       console.log('\n=== CHICHA PAIRING CODE (enter in WhatsApp Business, Link with phone number) ===');
       console.log(`Pairing code for +${BOT_NUMBER}: ${code}`);
       console.log('================================================================================\n');
     } catch (e) {
-      console.log('Pairing code request failed, falling back to QR:', e.message);
+      console.log('Pairing code request failed:', e.message, '- retrying once in 5s, then falling back to QR.');
+      pairingRequested = false;
+      setTimeout(requestPairingCodeOnce, 5000);
     }
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log('\nScan this QR from WhatsApp Business > Settings > Linked Devices (bot number +1 470 269 4520):\n');
-      qrcode.generate(qr, { small: true });
+      if (LINK_METHOD === 'code' && !state.creds.registered) {
+        console.log('\nLink method is code — requesting 8-digit pairing code instead of QR...\n');
+        requestPairingCodeOnce();
+      } else {
+        console.log('\nScan this QR from WhatsApp Business > Settings > Linked Devices (bot number +1 470 269 4520):\n');
+        qrcode.generate(qr, { small: true });
+      }
     }
     if (connection === 'open') { connectAttempts = 0; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for @chicha questions in the group.'); }
     if (connection === 'close') {

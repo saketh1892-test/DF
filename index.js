@@ -1,0 +1,217 @@
+// Precious Pick Group Agent — real bot (not a skeleton)
+// Linked-device login via Baileys on the spare bot number only:
+//   +1 (470) 269-4520 — never Shashi's personal number, never the business number.
+// Tag-only. Saketh + Shashi only. Never invent sales / customers / payments.
+// Run:  node index.js            (connects, prints QR to scan from WhatsApp Business)
+//       node index.js --check    (no WhatsApp connection — validates config only)
+require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+
+const AGENT_PROMPT = fs.readFileSync(path.join(__dirname, 'agent-prompt.md'), 'utf8');
+const ORDERS_FILE = path.join(__dirname, 'orders.json');
+const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
+const BOT_NUMBER = (process.env.BOT_NUMBER || '+14702694520').replace(/\D/g, '');
+const TEST_GROUP_JID = process.env.TEST_GROUP_JID || '';
+
+function normNum(v) {
+  const d = String(v || '').replace(/\D/g, '');
+  // Ignore incomplete entries such as a bare country code ("91") — a real
+  // admin number must be at least 10 digits. Saketh's own number is not
+  // recorded yet; add it to .env as ADMIN_SAKETH once known.
+  return d.length >= 10 ? d : '';
+}
+const ADMIN_NUMBERS = [process.env.ADMIN_SAKETH, process.env.ADMIN_SHASHI]
+  .map(normNum).filter(Boolean);
+const ADMIN_JIDS = new Set(ADMIN_NUMBERS.map((n) => `${n}@s.whatsapp.net`));
+
+// ---- orders / sales data (saved orders only — never invented) ----
+function loadOrders() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(ORDERS_FILE, 'utf8'));
+    return Array.isArray(raw.orders) ? raw.orders : Array.isArray(raw) ? raw : [];
+  } catch { return []; }
+}
+function todayStrIST(d = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+}
+function salesSummary(orders) {
+  const today = todayStrIST();
+  const todays = orders.filter((o) => (o.date || '').startsWith(today));
+  const idly = todays.reduce((s, o) => s + (o.idly || 0), 0);
+  const pulao = todays.reduce((s, o) => s + (o.pulao || 0), 0);
+  const revenue = idly * 15 + pulao * 40;
+  const mobiles = todays.map((o) => String(o.mobile || '')).filter(Boolean);
+  const totalCustomers = new Set(mobiles).size;
+  const seenBefore = new Set(
+    orders.filter((o) => !(o.date || '').startsWith(today)).map((o) => String(o.mobile || '')),
+  );
+  const returning = new Set(mobiles.filter((m) => seenBefore.has(m))).size;
+  const repeatRate = totalCustomers ? Math.round((returning / totalCustomers) * 100) : 0;
+  const bestSeller = todays.length === 0 ? 'none yet' : (idly >= pulao ? 'Idly' : 'Veg Pulao');
+  return { today, orders: todays.length, idly, pulao, revenue, totalCustomers, returning, repeatRate, bestSeller };
+}
+function salesContext() {
+  const orders = loadOrders();
+  const s = salesSummary(orders);
+  return [
+    `Today (${s.today}, Noida): ${s.orders} orders, ${s.idly} idly, ${s.pulao} pulao, revenue Rs ${s.revenue}.`,
+    `Customers today: ${s.totalCustomers} total, ${s.returning} returning, repeat rate ${s.repeatRate}%. Best seller: ${s.bestSeller}.`,
+    'Prices, confirmed only: Idly Rs 15 per piece, Vegetable Pulao Rs 40 per plate. If there are no orders, say 0 — never invent any.',
+  ].join('\n');
+}
+
+// ---- AI answer (Claude Haiku first, OpenAI fallback) ----
+async function askAI(question, extraContext) {
+  const provider = (process.env.AI_PROVIDER || 'claude').toLowerCase();
+  const system = `${AGENT_PROMPT}\n\nLive data (only source of truth for numbers):\n${salesContext()}\n${extraContext || ''}`;
+  if (provider === 'claude') {
+    if (!process.env.ANTHROPIC_API_KEY) return 'Claude API key is not set yet. Saketh, please send it through the secure link — never in chat — and I will answer after that.';
+    const Anthropic = require('@anthropic-ai/sdk').default || require('@anthropic-ai/sdk');
+    const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    const res = await client.messages.create({
+      model: process.env.CLAUDE_MODEL || 'claude-haiku-5-5',
+      max_tokens: 400,
+      system,
+      messages: [{ role: 'user', content: question }],
+    });
+    return res.content.map((b) => b.text || '').join('').trim();
+  }
+  if (!process.env.OPENAI_API_KEY) return 'OpenAI API key is not set yet. Please send it through the secure link — never in chat.';
+  const OpenAI = require('openai').default || require('openai');
+  const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  const res = await client.chat.completions.create({
+    model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+    max_tokens: 400,
+    messages: [{ role: 'system', content: system }, { role: 'user', content: question }],
+  });
+  return (res.choices[0]?.message?.content || '').trim();
+}
+
+// ---- WhatsApp helpers ----
+function messageText(msg) {
+  const m = msg.message || {};
+  return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '';
+}
+function senderNumber(msg) {
+  const raw = msg.key.participant || msg.key.remoteJid || '';
+  return String(raw).split('@')[0].replace(/\D/g, '');
+}
+function isTagged(msg, text) {
+  if (/@agent/i.test(text)) return true;
+  const ctx = msg.message?.extendedTextMessage?.contextInfo;
+  const mentioned = (ctx?.mentionedJid || []).map((j) => String(j).split('@')[0]);
+  return mentioned.includes(BOT_NUMBER) || mentioned.includes(`91${BOT_NUMBER}`) || false;
+}
+function isInWindowIST() {
+  const h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false }).format(new Date()));
+  return h >= 7 && h < 21;
+}
+
+let connectAttempts = 0;
+async function start() {
+  connectAttempts++;
+  if (connectAttempts > 10) { console.log('Stopped after 10 failed connects — Railway/PM2 will restart the bot. If this keeps happening, check the server network (WhatsApp WebSocket must not be blocked).'); process.exit(1); }
+  const { default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = require('@whiskeysockets/baileys');
+  const qrcode = require('qrcode-terminal');
+  const { last30Mins } = require('./phonepe');
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+  console.log('Precious Pick Agent starting...');
+  console.log('Bot number:', `+${BOT_NUMBER}`);
+  console.log('Admins allowed:', ADMIN_NUMBERS.join(', ') || '(none set — add ADMIN_SHASHI / ADMIN_SAKETH in .env)');
+  if (!process.env.ANTHROPIC_API_KEY && (process.env.AI_PROVIDER || 'claude') === 'claude') {
+    console.log('WARNING: ANTHROPIC_API_KEY is not set. The bot will connect, but will tell the group the key is missing instead of answering.');
+  }
+  console.log('Agent prompt loaded,', AGENT_PROMPT.length, 'chars');
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    browser: ['Precious Pick Agent', 'Chrome', '1.0'],
+    syncFullHistory: false,
+  });
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      console.log('\nScan this QR from WhatsApp Business > Settings > Linked Devices (bot number +1 470 269 4520):\n');
+      qrcode.generate(qr, { small: true });
+    }
+    if (connection === 'open') { connectAttempts = 0; console.log('Connected to WhatsApp as bot number. Waiting for @agent questions in the test group.'); }
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      const loggedOut = code === DisconnectReason.loggedOut;
+      console.log('Connection closed.', loggedOut ? 'Logged out — delete auth_info_baileys and scan again.' : `Reconnecting (code ${code})...`);
+      if (!loggedOut) setTimeout(start, 5000); else process.exit(1);
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    for (const msg of messages || []) {
+      try {
+        if (!msg.message || msg.key.fromMe) continue;
+        const remoteJid = msg.key.remoteJid || '';
+        if (!remoteJid.endsWith('@g.us')) continue; // group only
+        if (TEST_GROUP_JID && remoteJid !== TEST_GROUP_JID) continue;
+        const from = senderNumber(msg);
+        if (!ADMIN_JIDS.has(`${from}@s.whatsapp.net`)) continue; // Saketh + Shashi only
+        const text = messageText(msg);
+        if (!text || !isTagged(msg, text)) continue; // tag-only
+        const question = text.replace(/@agent/gi, '').trim() || 'How many orders today?';
+        console.log(`@agent question from +${from} in ${remoteJid}: ${question}`);
+
+        let extra = '';
+        if (/last 30|30 min/i.test(question)) {
+          const p = await last30Mins();
+          extra = p.note
+            ? `PhonePe live: ${p.note}`
+            : `PhonePe live, last 30 mins: ${p.count} payments, total Rs ${p.totalRs}. ` +
+              p.transactions.map((t) => `${t.time} — Rs ${t.amountRs} — ${t.status}`).join('; ');
+        }
+        const answer = await askAI(question, extra);
+        await sock.sendMessage(remoteJid, { text: answer }, { quoted: msg });
+      } catch (e) {
+        console.error('Failed to answer a group question:', e.message);
+      }
+    }
+  });
+
+  // 2-hour in-group report, 7am–9pm Noida, only when the test group is known.
+  setInterval(async () => {
+    if (!TEST_GROUP_JID || !isInWindowIST()) return;
+    try {
+      const s = salesSummary(loadOrders());
+      const p = await last30Mins();
+      const text =
+        `Precious Pick — 2-hour report (Noida)\n` +
+        `Today so far: ${s.idly} idly, ${s.pulao} pulao, ${s.orders} orders, Rs ${s.revenue}\n` +
+        `Repeating customers today: ${s.returning} returning out of ${s.totalCustomers} total, repeat rate ${s.repeatRate}%\n` +
+        (p.note ? `PhonePe today: ${p.note}` : `PhonePe last 30 mins: ${p.count} payments, Rs ${p.totalRs}`);
+      await sock.sendMessage(TEST_GROUP_JID, { text });
+    } catch (e) { console.error('2-hour report failed:', e.message); }
+  }, 2 * 60 * 60 * 1000);
+}
+
+// --check: validate config without connecting to WhatsApp
+async function checkOnly() {
+  console.log('Precious Pick Agent — config check (no WhatsApp connection)');
+  console.log('Bot number:', `+${BOT_NUMBER}`);
+  console.log('Admins:', ADMIN_NUMBERS.join(', ') || '(none in .env yet — copy .env.example to .env and fill ADMIN_SAKETH with your full number; ADMIN_SHASHI is +916303042625)');
+  console.log('AI provider:', process.env.AI_PROVIDER || 'claude', '| model:', process.env.CLAUDE_MODEL || 'claude-haiku-5-5');
+  console.log('Claude key set:', Boolean(process.env.ANTHROPIC_API_KEY), '| OpenAI key set:', Boolean(process.env.OPENAI_API_KEY));
+  console.log('Test group JID:', TEST_GROUP_JID || '(not set yet — fill after bot joins the group)');
+  console.log('Agent prompt:', AGENT_PROMPT.length, 'chars');
+  console.log('Sales now:', salesContext().replace(/\n/g, ' '));
+  const { last30Mins } = require('./phonepe');
+  const p = await last30Mins();
+  console.log('PhonePe last 30 mins:', p.note || `${p.count} payments, Rs ${p.totalRs}`);
+  console.log('Check OK — code loads. To connect, run: node index.js');
+}
+
+if (require.main === module) {
+  if (process.argv.includes('--check')) checkOnly().catch((e) => { console.error(e); process.exit(1); });
+  else start().catch((e) => { console.error('Bot failed to start:', e); process.exit(1); });
+}
+module.exports = { salesSummary, salesContext, loadOrders };

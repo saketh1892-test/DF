@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@whiskeysockets/baileys": "^7.2.1",
+    "dotenv": "^16.4.0",
+    "node-fetch": "^3.3.0",
+    "openai": "^7.72.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "description": "Precious Pick WhatsApp group agent \u2014 tag-only, Saketh + Shashi only, PhonePe live via Transaction List API",
+  "main": "index.js",
+  "name": "precious-pick-group-agent",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node index.js --check"
+  },
+  "version": "0.1.0"
+}

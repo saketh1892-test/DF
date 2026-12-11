@@ -1,7 +1,7 @@
-// Precious Pick Group Agent — real bot (not a skeleton)
+// Precious Pick Group Agent — Chicha
 // Linked-device login via Baileys on the spare bot number only:
 //   +1 (470) 269-4520 — never Shashi's personal number, never the business number.
-// Tag-only. Saketh + Shashi only. Never invent sales / customers / payments.
+// Tag-only (@chicha). Saketh + Shashi only. Never invent sales / customers / payments.
 // Run:  node index.js            (connects, prints QR to scan from WhatsApp Business)
 //       node index.js --check    (no WhatsApp connection — validates config only)
 require('dotenv').config();
@@ -97,8 +97,9 @@ function senderNumber(msg) {
   const raw = msg.key.participant || msg.key.remoteJid || '';
   return String(raw).split('@')[0].replace(/\D/g, '');
 }
+const AGENT_TAG = (process.env.AGENT_TAG || 'chicha').replace(/^@/, '');
 function isTagged(msg, text) {
-  if (/@agent/i.test(text)) return true;
+  if (new RegExp(`@${AGENT_TAG}`, 'i').test(text) || /@agent/i.test(text)) return true;
   const ctx = msg.message?.extendedTextMessage?.contextInfo;
   const mentioned = (ctx?.mentionedJid || []).map((j) => String(j).split('@')[0]);
   return mentioned.includes(BOT_NUMBER) || mentioned.includes(`91${BOT_NUMBER}`) || false;
@@ -129,7 +130,7 @@ async function start() {
   const sock = makeWASocket({
     version,
     auth: state,
-    browser: ['Precious Pick Agent', 'Chrome', '1.0'],
+    browser: ['Chicha', 'Chrome', '1.0'],
     syncFullHistory: false,
   });
   sock.ev.on('creds.update', saveCreds);
@@ -139,7 +140,7 @@ async function start() {
       console.log('\nScan this QR from WhatsApp Business > Settings > Linked Devices (bot number +1 470 269 4520):\n');
       qrcode.generate(qr, { small: true });
     }
-    if (connection === 'open') { connectAttempts = 0; console.log('Connected to WhatsApp as bot number. Waiting for @agent questions in the test group.'); }
+    if (connection === 'open') { connectAttempts = 0; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for @chicha questions in the group.'); }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
@@ -159,8 +160,8 @@ async function start() {
         if (!ADMIN_JIDS.has(`${from}@s.whatsapp.net`)) continue; // Saketh + Shashi only
         const text = messageText(msg);
         if (!text || !isTagged(msg, text)) continue; // tag-only
-        const question = text.replace(/@agent/gi, '').trim() || 'How many orders today?';
-        console.log(`@agent question from +${from} in ${remoteJid}: ${question}`);
+        const question = text.replace(new RegExp(`@${AGENT_TAG}`, 'gi'), '').replace(/@agent/gi, '').trim() || 'How many orders today?';
+        console.log(`@chicha question from +${from} in ${remoteJid}: ${question}`);
 
         let extra = '';
         if (/last 30|30 min/i.test(question)) {

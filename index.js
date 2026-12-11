@@ -97,6 +97,22 @@ function senderNumber(msg) {
   const raw = msg.key.participant || msg.key.remoteJid || '';
   return String(raw).split('@')[0].replace(/\D/g, '');
 }
+// WhatsApp now sends group senders as a LID (e.g. 123456@lid), not their
+// phone number. Baileys also carries the real phone number in
+// key.participantPn / key.participantAlt. Check all of them, otherwise
+// the admin check silently drops every message from Saketh/Shashi.
+function senderCandidates(msg) {
+  const k = msg.key || {};
+  const out = [];
+  for (const raw of [k.participantPn, k.participantAlt, k.participant, k.remoteJid]) {
+    const n = String(raw || '').split('@')[0].replace(/\D/g, '');
+    if (n.length >= 10 && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+function isAdminSender(msg) {
+  return senderCandidates(msg).some((n) => ADMIN_JIDS.has(`${n}@s.whatsapp.net`));
+}
 const AGENT_TAG = (process.env.AGENT_TAG || 'chicha').replace(/^@/, '');
 const LINK_METHOD = (process.env.LINK_METHOD || 'qr').toLowerCase(); // qr | code
 function isTagged(msg, text) {
@@ -257,8 +273,10 @@ async function start() {
         if (!remoteJid.endsWith('@g.us')) continue; // group only
         if (TEST_GROUP_JID && remoteJid !== TEST_GROUP_JID) continue;
         const from = senderNumber(msg);
-        if (!ADMIN_JIDS.has(`${from}@s.whatsapp.net`)) continue; // Saketh + Shashi only
         const text = messageText(msg);
+        // Debug: log EVERY group message, so a silent drop is visible in Railway logs.
+        console.log(`Group msg in ${remoteJid} from ${from} (candidates: ${senderCandidates(msg).join(',')}) admin=${isAdminSender(msg)} tagged=${text ? isTagged(msg, text) : false} text="${(text || '').slice(0, 80)}"`);
+        if (!isAdminSender(msg)) continue; // Saketh + Shashi only
         if (!text || !isTagged(msg, text)) continue; // tag-only
         const question = text.replace(new RegExp(`@${AGENT_TAG}`, 'gi'), '').replace(/@agent/gi, '').trim() || 'How many orders today?';
         console.log(`@chicha question from +${from} in ${remoteJid}: ${question}`);

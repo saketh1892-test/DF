@@ -134,7 +134,43 @@ async function start() {
     browser: ['Chicha', 'Chrome', '1.0'],
     syncFullHistory: false,
   });
-  sock.ev.on('creds.update', saveCreds);
+  // ---- QR web page: a clean, scannable QR image at /qr ----
+  // The ASCII QR in Railway logs is unreadable and changes every 20s.
+  // This serves a real PNG QR on Railway's public URL, so you open it
+  // on a laptop / another screen and scan it with WhatsApp Business.
+  // Railway: Settings > Networking > Generate Domain, then open https://<domain>/qr
+  const http = require('http');
+  const QRCode = require('qrcode');
+  let currentQR = null;
+  let isConnected = false;
+  const PORT = Number(process.env.PORT || 3000);
+  const PUBLIC_DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || '';
+  const qrServer = http.createServer(async (req, res) => {
+    if (req.url === '/qr' || req.url === '/') {
+      if (isConnected || state.creds.registered) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<h1>Chicha is connected to WhatsApp</h1><p>No QR needed. Add +1 (470) 269-4520 to the DOMINANT - Admins group and test @chicha how many orders today?</p>');
+        return;
+      }
+      if (!currentQR) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<h1>Chicha — waiting for QR…</h1><p>Refresh this page in a few seconds.</p><script>setTimeout(()=>location.reload(),5000)</script>');
+        return;
+      }
+      try {
+        const dataUrl = await QRCode.toDataURL(currentQR, { width: 400, margin: 2 });
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Chicha — Scan QR</title></head><body style="font-family:sans-serif;text-align:center;padding:20px"><h1>Chicha — Scan this QR</h1><p>WhatsApp Business &gt; Settings &gt; Linked Devices &gt; Link a Device<br>Bot number: +1 (470) 269-4520</p><img src="${dataUrl}" style="width:320px;height:320px"><p>QR refreshes every 20 seconds — this page auto-refreshes.</p><script>setTimeout(()=>location.reload(),15000)</script></body></html>`);
+      } catch (e) {
+        res.writeHead(500); res.end('QR error: ' + e.message);
+      }
+      return;
+    }
+    res.writeHead(404); res.end('Not found — open /qr');
+  });
+  qrServer.listen(PORT, () => {
+    console.log(`QR page running on port ${PORT}` + (PUBLIC_DOMAIN ? ` — open https://${PUBLIC_DOMAIN}/qr` : ' — generate a public domain in Railway Settings > Networking, then open https://<domain>/qr'));
+  });
 
   // Pairing-code login — no QR scanning needed.
   // Set LINK_METHOD=code in Railway, then enter the 8-digit code in
@@ -143,10 +179,13 @@ async function start() {
   // IMPORTANT: requestPairingCode must run AFTER the socket is connected
   // to WhatsApp (first QR event). Asking for it right after makeWASocket
   // fails with "Connection Closed" — that was the bug in the first version.
-  let pairingRequested = false;
+  // NOTE 2026-12-11: WhatsApp returned "bad-request" for the pairing code
+  // on this number, twice. So after 2 failed tries we stop asking and
+  // fall back to the clean QR image at /qr — do not retry forever.
+  let pairingAttempts = 0;
   async function requestPairingCodeOnce() {
-    if (pairingRequested || state.creds.registered) return;
-    pairingRequested = true;
+    if (pairingAttempts >= 2 || state.creds.registered) return;
+    pairingAttempts++;
     await new Promise((r) => setTimeout(r, 2000));
     try {
       const code = await sock.requestPairingCode(BOT_NUMBER);
@@ -154,23 +193,26 @@ async function start() {
       console.log(`Pairing code for +${BOT_NUMBER}: ${code}`);
       console.log('================================================================================\n');
     } catch (e) {
-      console.log('Pairing code request failed:', e.message, '- retrying once in 5s, then falling back to QR.');
-      pairingRequested = false;
-      setTimeout(requestPairingCodeOnce, 5000);
+      console.log(`Pairing code request failed (${pairingAttempts}/2):`, e.message);
+      if (pairingAttempts < 2) {
+        setTimeout(requestPairingCodeOnce, 5000);
+      } else {
+        console.log('Pairing code did not work for this number (bad-request). Use the clean QR image instead — open the /qr page above and scan it with WhatsApp Business.');
+      }
     }
   }
 
   sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
     if (qr) {
+      currentQR = qr;
       if (LINK_METHOD === 'code' && !state.creds.registered) {
         console.log('\nLink method is code — requesting 8-digit pairing code instead of QR...\n');
         requestPairingCodeOnce();
       } else {
-        console.log('\nScan this QR from WhatsApp Business > Settings > Linked Devices (bot number +1 470 269 4520):\n');
-        qrcode.generate(qr, { small: true });
+        console.log(`\nClean QR is on the web page — open https://${PUBLIC_DOMAIN || '<your-railway-domain>'}/qr and scan it with WhatsApp Business (bot +1 470 269 4520).\n`);
       }
     }
-    if (connection === 'open') { connectAttempts = 0; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for @chicha questions in the group.'); }
+    if (connection === 'open') { connectAttempts = 0; isConnected = true; currentQR = null; console.log('Connected to WhatsApp as Chicha (bot number). Waiting for @chicha questions in the group.'); }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;

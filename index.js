@@ -111,6 +111,50 @@ function isInWindowIST() {
 }
 
 let connectAttempts = 0;
+
+// ---- QR web page: a clean, scannable QR image at /qr ----
+// Created ONCE at module level, never inside start().
+// BUG fixed 2026-12-11: start() runs again on every WhatsApp reconnect,
+// and creating a new HTTP server each time crashed with
+// EADDRINUSE :::8080 (port already in use by the first server).
+// The server now lives once, and start() only updates currentQR / isConnected.
+const http = require('http');
+const QRCode = require('qrcode');
+let currentQR = null;
+let isConnected = false;
+let isRegistered = false;
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || '';
+const qrServer = http.createServer(async (req, res) => {
+  if (req.url === '/qr' || req.url === '/') {
+    if (isConnected || isRegistered) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<h1>Chicha is connected to WhatsApp</h1><p>No QR needed. Add +1 (470) 269-4520 to the DOMINANT - Admins group and test @chicha how many orders today?</p>');
+      return;
+    }
+    if (!currentQR) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<h1>Chicha — waiting for QR…</h1><p>Refresh this page in a few seconds.</p><script>setTimeout(()=>location.reload(),5000)</script>');
+      return;
+    }
+    try {
+      const dataUrl = await QRCode.toDataURL(currentQR, { width: 400, margin: 2 });
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Chicha — Scan QR</title></head><body style="font-family:sans-serif;text-align:center;padding:20px"><h1>Chicha — Scan this QR</h1><p>WhatsApp Business &gt; Settings &gt; Linked Devices &gt; Link a Device<br>Bot number: +1 (470) 269-4520</p><img src="${dataUrl}" style="width:320px;height:320px"><p>QR refreshes every 20 seconds — this page auto-refreshes.</p><script>setTimeout(()=>location.reload(),15000)</script></body></html>`);
+    } catch (e) {
+      res.writeHead(500); res.end('QR error: ' + e.message);
+    }
+    return;
+  }
+  res.writeHead(404); res.end('Not found — open /qr');
+});
+qrServer.on('error', (e) => console.log('QR page server error (bot keeps running):', e.message));
+if (!process.argv.includes('--check')) {
+  qrServer.listen(PORT, () => {
+    console.log(`QR page running on port ${PORT}` + (PUBLIC_DOMAIN ? ` — open https://${PUBLIC_DOMAIN}/qr` : ' — generate a public domain in Railway Settings > Networking, then open https://<domain>/qr'));
+  });
+}
+
 async function start() {
   connectAttempts++;
   if (connectAttempts > 10) { console.log('Stopped after 10 failed connects — Railway/PM2 will restart the bot. If this keeps happening, check the server network (WhatsApp WebSocket must not be blocked).'); process.exit(1); }
@@ -119,6 +163,7 @@ async function start() {
   const { last30Mins } = require('./phonepe');
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  isRegistered = Boolean(state.creds.registered);
   const { version } = await fetchLatestBaileysVersion();
   console.log('Precious Pick Agent starting...');
   console.log('Bot number:', `+${BOT_NUMBER}`);
@@ -133,43 +178,6 @@ async function start() {
     auth: state,
     browser: ['Chicha', 'Chrome', '1.0'],
     syncFullHistory: false,
-  });
-  // ---- QR web page: a clean, scannable QR image at /qr ----
-  // The ASCII QR in Railway logs is unreadable and changes every 20s.
-  // This serves a real PNG QR on Railway's public URL, so you open it
-  // on a laptop / another screen and scan it with WhatsApp Business.
-  // Railway: Settings > Networking > Generate Domain, then open https://<domain>/qr
-  const http = require('http');
-  const QRCode = require('qrcode');
-  let currentQR = null;
-  let isConnected = false;
-  const PORT = Number(process.env.PORT || 3000);
-  const PUBLIC_DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || '';
-  const qrServer = http.createServer(async (req, res) => {
-    if (req.url === '/qr' || req.url === '/') {
-      if (isConnected || state.creds.registered) {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<h1>Chicha is connected to WhatsApp</h1><p>No QR needed. Add +1 (470) 269-4520 to the DOMINANT - Admins group and test @chicha how many orders today?</p>');
-        return;
-      }
-      if (!currentQR) {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<h1>Chicha — waiting for QR…</h1><p>Refresh this page in a few seconds.</p><script>setTimeout(()=>location.reload(),5000)</script>');
-        return;
-      }
-      try {
-        const dataUrl = await QRCode.toDataURL(currentQR, { width: 400, margin: 2 });
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Chicha — Scan QR</title></head><body style="font-family:sans-serif;text-align:center;padding:20px"><h1>Chicha — Scan this QR</h1><p>WhatsApp Business &gt; Settings &gt; Linked Devices &gt; Link a Device<br>Bot number: +1 (470) 269-4520</p><img src="${dataUrl}" style="width:320px;height:320px"><p>QR refreshes every 20 seconds — this page auto-refreshes.</p><script>setTimeout(()=>location.reload(),15000)</script></body></html>`);
-      } catch (e) {
-        res.writeHead(500); res.end('QR error: ' + e.message);
-      }
-      return;
-    }
-    res.writeHead(404); res.end('Not found — open /qr');
-  });
-  qrServer.listen(PORT, () => {
-    console.log(`QR page running on port ${PORT}` + (PUBLIC_DOMAIN ? ` — open https://${PUBLIC_DOMAIN}/qr` : ' — generate a public domain in Railway Settings > Networking, then open https://<domain>/qr'));
   });
 
   // Pairing-code login — no QR scanning needed.

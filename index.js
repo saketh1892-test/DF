@@ -1,7 +1,9 @@
 // Precious Pick Group Agent — Chicha
 // Linked-device login via Baileys on the spare bot number only:
 //   +1 (470) 269-4520 — never Shashi's personal number, never the business number.
-// Tag-only (@chicha). Saketh + Shashi only. Never invent sales / customers / payments.
+// Chat mode, no @ needed for admins. Group members can chat when they say chicha;
+// DM, order saving and sales numbers are Saketh + Shashi (admins) only.
+// Never invent sales / customers / payments.
 // Run:  node index.js            (connects, prints QR to scan from WhatsApp Business)
 //       node index.js --check    (no WhatsApp connection — validates config only)
 require('dotenv').config();
@@ -9,8 +11,14 @@ const fs = require('fs');
 const path = require('path');
 
 const AGENT_PROMPT = fs.readFileSync(path.join(__dirname, 'agent-prompt.md'), 'utf8');
-const ORDERS_FILE = path.join(__dirname, 'orders.json');
 const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
+// Orders + the report group live in the Railway Volume (auth_info_baileys)
+// when it exists, so they survive redeploys like the login does.
+// Locally they fall back to this folder.
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync(AUTH_DIR) ? AUTH_DIR : __dirname);
+const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
+const GROUP_FILE = path.join(DATA_DIR, 'group.json');
+const MEMORY_FILE = path.join(DATA_DIR, 'memory.json'); // chat memory, in Volume
 const BOT_NUMBER = (process.env.BOT_NUMBER || '+14702694520').replace(/\D/g, '');
 const TEST_GROUP_JID = process.env.TEST_GROUP_JID || '';
 
@@ -31,6 +39,41 @@ function loadOrders() {
     const raw = JSON.parse(fs.readFileSync(ORDERS_FILE, 'utf8'));
     return Array.isArray(raw.orders) ? raw.orders : Array.isArray(raw) ? raw : [];
   } catch { return []; }
+}
+function saveOrders(orders) {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(ORDERS_FILE, JSON.stringify({ orders }, null, 2)); return true; }
+  catch { return false; }
+}
+function nowISTTime(d = new Date()) {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
+}
+// "order: Ramesh, 4 idly, 1 pulao" / "order: 9876543210, 2 pulao"
+// Returns { name, mobile, idly, pulao, amount } or null when it is not an order.
+function parseOrder(text) {
+  const m = String(text || '').trim().match(/^order\s*:?\s*(.+)$/i);
+  if (!m) return null;
+  const body = m[1];
+  const idly = parseInt((body.match(/(\d+)\s*(?:idly|idli)/i) || [])[1] || '0', 10);
+  const pulao = parseInt((body.match(/(\d+)\s*(?:pulao|pulav)/i) || [])[1] || '0', 10);
+  if (!idly && !pulao) return null;
+  const mobile = (body.match(/\b(\d{10})\b/) || [])[1] || '';
+  const name = body
+    .replace(/\b\d{10}\b/g, '')
+    .replace(/\d+\s*(?:idly|idli|pulao|pulav)/gi, '')
+    .replace(/[,;]+/g, ' ').trim() || 'Customer';
+  return { name, mobile, idly, pulao, amount: idly * 15 + pulao * 40 };
+}
+// The group Chicha reports in: the env value wins, otherwise the first
+// group an admin talks in, saved so it survives restarts.
+function reportGroup() {
+  if (TEST_GROUP_JID) return TEST_GROUP_JID;
+  try { return JSON.parse(fs.readFileSync(GROUP_FILE, 'utf8')).groupJid || ''; }
+  catch { return ''; }
+}
+function saveReportGroup(jid) {
+  if (TEST_GROUP_JID || !jid) return;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(GROUP_FILE, JSON.stringify({ groupJid: jid })); }
+  catch {}
 }
 function todayStrIST(d = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
@@ -61,31 +104,67 @@ function salesContext() {
   ].join('\n');
 }
 
+// ---- chat memory (2026-12-12, Saketh: keep Haiku, add memory) ----
+// Last 12 exchanges per chat, saved in the Railway Volume so Chicha
+// remembers the conversation across redeploys, like ChatGPT does.
+function loadMemory() {
+  try { const r = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8')); return (r && typeof r === 'object') ? r : {}; }
+  catch { return {}; }
+}
+function chatHistory(chatJid) {
+  if (!chatJid) return [];
+  const h = loadMemory()[chatJid];
+  return Array.isArray(h) ? h.slice(-24) : [];
+}
+function remember(chatJid, question, answer) {
+  if (!chatJid || !question || !answer) return;
+  try {
+    const mem = loadMemory();
+    const h = Array.isArray(mem[chatJid]) ? mem[chatJid] : [];
+    h.push({ role: 'user', content: String(question).slice(0, 1000) });
+    h.push({ role: 'assistant', content: String(answer).slice(0, 1500) });
+    mem[chatJid] = h.slice(-24);
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(MEMORY_FILE, JSON.stringify(mem));
+  } catch {}
+}
+
 // ---- AI answer (Claude Haiku first, OpenAI fallback) ----
-async function askAI(question, extraContext) {
+// opts: { chatJid, isAdmin } — non-admins in the group can chat, but
+// sales / PhonePe numbers are admin-only, so live data is hidden then.
+async function askAI(question, extraContext, opts = {}) {
   const provider = (process.env.AI_PROVIDER || 'claude').toLowerCase();
-  const system = `${AGENT_PROMPT}\n\nLive data (only source of truth for numbers):\n${salesContext()}\n${extraContext || ''}`;
+  const isAdmin = opts.isAdmin !== false;
+  const live = isAdmin
+    ? `Live data (only source of truth for numbers):\n${salesContext()}\n${extraContext || ''}`
+    : 'Sales, revenue, customer and PhonePe numbers are admin-only (Saketh and Shashi). If asked, say politely that only the admins can see those numbers. You can still chat generally about Precious Pick, the menu (Idly Rs 15, Veg Pulao Rs 40), and food.';
+  const system = `${AGENT_PROMPT}\n\nThink carefully before answering, use the conversation memory, then reply concisely but completely — a short answer with the reason and one clear next step, not a one-line counter reply. Do not repeat what you already said.\n\n${live}`;
+  const history = chatHistory(opts.chatJid);
+  let answer = '';
   if (provider === 'claude') {
     if (!process.env.ANTHROPIC_API_KEY) return 'Claude API key is not set yet. Saketh, please send it through the secure link — never in chat — and I will answer after that.';
     const Anthropic = require('@anthropic-ai/sdk').default || require('@anthropic-ai/sdk');
     const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
     const res = await client.messages.create({
       model: process.env.CLAUDE_MODEL || 'claude-haiku-5-5',
-      max_tokens: 400,
+      max_tokens: 450,
       system,
-      messages: [{ role: 'user', content: question }],
+      messages: [...history, { role: 'user', content: question }],
     });
-    return res.content.map((b) => b.text || '').join('').trim();
+    answer = res.content.map((b) => b.text || '').join('').trim();
+  } else {
+    if (!process.env.OPENAI_API_KEY) return 'OpenAI API key is not set yet. Please send it through the secure link — never in chat.';
+    const OpenAI = require('openai').default || require('openai');
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const res = await client.chat.completions.create({
+      model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+      max_tokens: 450,
+      messages: [{ role: 'system', content: system }, ...history, { role: 'user', content: question }],
+    });
+    answer = (res.choices[0]?.message?.content || '').trim();
   }
-  if (!process.env.OPENAI_API_KEY) return 'OpenAI API key is not set yet. Please send it through the secure link — never in chat.';
-  const OpenAI = require('openai').default || require('openai');
-  const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  const res = await client.chat.completions.create({
-    model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
-    max_tokens: 400,
-    messages: [{ role: 'system', content: system }, { role: 'user', content: question }],
-  });
-  return (res.choices[0]?.message?.content || '').trim();
+  remember(opts.chatJid, question, answer);
+  return answer;
 }
 
 // ---- WhatsApp helpers ----
@@ -123,9 +202,10 @@ function isTagged(msg, text) {
   const mentioned = (ctx?.mentionedJid || []).map((j) => String(j).split('@')[0]);
   return mentioned.includes(BOT_NUMBER) || mentioned.includes(`91${BOT_NUMBER}`) || false;
 }
-function isInWindowIST() {
-  const h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false }).format(new Date()));
-  return h >= 7 && h < 21;
+function istParts(d = new Date()) {
+  const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(d);
+  const get = (t) => p.find((x) => x.type === t).value;
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, hm: `${get('hour')}:${get('minute')}` };
 }
 
 let connectAttempts = 0;
@@ -158,7 +238,7 @@ const qrServer = http.createServer(async (req, res) => {
   if (req.url === '/qr' || req.url === '/') {
     if (isConnected || isRegistered) {
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end('<h1>Chicha is connected to WhatsApp</h1><p>No QR needed. Add +1 (470) 269-4520 to the DOMINANT - Admins group and test @chicha how many orders today?</p>');
+      res.end('<h1>Chicha is connected to WhatsApp</h1><p>No QR needed. Add +1 (470) 269-4520 to the DOMINANT - Admins group and test it with a plain message: how many orders today?</p>');
       return;
     }
     if (!currentQR) {
@@ -284,20 +364,56 @@ async function start() {
         // Debug: log EVERY message, so a silent drop is visible in Railway logs.
         console.log(`Msg in ${remoteJid} from ${from} (candidates: ${senderCandidates(msg).join(',')}) admin=${isAdminSender(msg) || ADMIN_JIDS.has(`${from}@s.whatsapp.net`)} text="${(text || '').slice(0, 80)}"`);
         const isAdmin = isAdminSender(msg) || ADMIN_JIDS.has(`${from}@s.whatsapp.net`);
-        if (!isAdmin) continue; // Saketh + Shashi only
         if (!text) continue;
+        // 2026-12-12, Saketh: Chicha can talk to anyone in the group,
+        // Saketh + Shashi are the admins. To avoid token burn / ban risk:
+        // - DM: admins only (a stranger with the bot number gets nothing)
+        // - Group non-admin: reply only when they say/tag chicha
+        // - Order saving + sales/PhonePe numbers: admins only (below)
+        if (!isGroup && !isAdmin) continue;
+        if (isGroup && !isAdmin && !isTagged(msg, text)) continue;
+        // Remember this group, so the morning / 2-hour / evening reports
+        // know where to go without anyone setting TEST_GROUP_JID by hand.
+        if (isGroup && isAdmin) saveReportGroup(remoteJid);
+        // "order: Ramesh, 4 idly, 1 pulao" — SAVE it. Before this fix
+        // Chicha only chatted about orders and forgot them, so every
+        // count, report and repeating-customer answer stayed at 0.
+        const order = parseOrder(text);
+        if (order && !isAdmin) {
+          await sock.sendMessage(remoteJid, { text: 'Only Saketh and Shashi (admins) can save orders. Please ask them to record it.' }, { quoted: msg });
+          continue;
+        }
+        if (order) {
+          const orders = loadOrders();
+          const s = salesSummary(orders);
+          // "order: Test, ..." is a dry run — it proves saving works
+          // without polluting today's real sales.
+          if (order.name.toLowerCase() === 'test') {
+            await sock.sendMessage(remoteJid, {
+              text: `Test OK ✅ ${order.idly} idly, ${order.pulao} pulao would be ₹${order.amount}. Not saved — today's real count is unchanged: ${s.orders} orders, ₹${s.revenue}.`,
+            }, { quoted: msg });
+            continue;
+          }
+          orders.push({ ...order, date: `${todayStrIST()} ${nowISTTime()}`, paid: false });
+          saveOrders(orders);
+          const s2 = salesSummary(orders);
+          await sock.sendMessage(remoteJid, {
+            text: `Saved ✅ ${order.name} — ${order.idly} idly, ${order.pulao} pulao, ₹${order.amount}.\nToday so far: ${s2.orders} orders, ${s2.idly} idly, ${s2.pulao} pulao, ₹${s2.revenue}.`,
+          }, { quoted: msg });
+          continue;
+        }
         const question = text.replace(new RegExp(`@${AGENT_TAG}`, 'gi'), '').replace(/@agent/gi, '').replace(/@My Chicha/gi, '').trim() || 'How many orders today?';
         console.log(`Chicha chat from +${from} in ${remoteJid}: ${question}`);
 
         let extra = '';
-        if (/last 30|30 min/i.test(question)) {
+        if (isAdmin && /last 30|30 min/i.test(question)) {
           const p = await last30Mins();
           extra = p.note
             ? `PhonePe live: ${p.note}`
             : `PhonePe live, last 30 mins: ${p.count} payments, total Rs ${p.totalRs}. ` +
               p.transactions.map((t) => `${t.time} — Rs ${t.amountRs} — ${t.status}`).join('; ');
         }
-        const answer = await askAI(question, extra);
+        const answer = await askAI(question, extra, { chatJid: remoteJid, isAdmin });
         await sock.sendMessage(remoteJid, { text: answer }, { quoted: msg });
       } catch (e) {
         console.error('Failed to answer a group question:', e.message);
@@ -305,20 +421,39 @@ async function start() {
     }
   });
 
-  // 2-hour in-group report, 7am–9pm Noida, only when the test group is known.
+  // Scheduled group messages, IST — morning goal 7:00, 2-hour reports
+  // 9/11/13/15/17/19/21, evening close 20:30. Each slot fires once.
+  // Before this fix the 2-hour report never fired at all: it required
+  // TEST_GROUP_JID, which was blank, and the morning/evening messages
+  // promised in agent-prompt.md had no code behind them.
+  const firedSlots = new Set();
   setInterval(async () => {
-    if (!TEST_GROUP_JID || !isInWindowIST()) return;
+    const group = reportGroup();
+    if (!group) return;
+    const { date, hm } = istParts();
+    const slot = `${date} ${hm}`;
+    if (firedSlots.has(slot)) return;
     try {
-      const s = salesSummary(loadOrders());
-      const p = await last30Mins();
-      const text =
-        `Precious Pick — 2-hour report (Noida)\n` +
-        `Today so far: ${s.idly} idly, ${s.pulao} pulao, ${s.orders} orders, Rs ${s.revenue}\n` +
-        `Repeating customers today: ${s.returning} returning out of ${s.totalCustomers} total, repeat rate ${s.repeatRate}%\n` +
-        (p.note ? `PhonePe today: ${p.note}` : `PhonePe last 30 mins: ${p.count} payments, Rs ${p.totalRs}`);
-      await sock.sendMessage(TEST_GROUP_JID, { text });
-    } catch (e) { console.error('2-hour report failed:', e.message); }
-  }, 2 * 60 * 60 * 1000);
+      if (hm === '07:00') {
+        firedSlots.add(slot);
+        await sock.sendMessage(group, { text: 'Good morning! What is the goal today — how many idly and pulao do we want to sell? Tell me the goal and I will track it.' });
+      } else if (['09:00', '11:00', '13:00', '15:00', '17:00', '19:00', '21:00'].includes(hm)) {
+        firedSlots.add(slot);
+        const s = salesSummary(loadOrders());
+        const p = await last30Mins();
+        const text =
+          `Precious Pick — 2-hour report (Noida)\n` +
+          `Today so far: ${s.idly} idly, ${s.pulao} pulao, ${s.orders} orders, Rs ${s.revenue}\n` +
+          `Repeating customers today: ${s.returning} returning out of ${s.totalCustomers} total, repeat rate ${s.repeatRate}%\n` +
+          (p.note ? `PhonePe today: ${p.note}` : `PhonePe last 30 mins: ${p.count} payments, Rs ${p.totalRs}`);
+        await sock.sendMessage(group, { text });
+      } else if (hm === '20:30') {
+        firedSlots.add(slot);
+        const close = await askAI('Give today\'s day close in simple English: total orders, idly, pulao, revenue, best seller, repeating customers, and 3 simple tips for tomorrow. Cost is not known yet — say so plainly, do not guess it.', '');
+        await sock.sendMessage(group, { text: close });
+      }
+    } catch (e) { console.error('Scheduled group message failed:', e.message); }
+  }, 60 * 1000);
 }
 
 // --check: validate config without connecting to WhatsApp
@@ -341,4 +476,4 @@ if (require.main === module) {
   if (process.argv.includes('--check')) checkOnly().catch((e) => { console.error(e); process.exit(1); });
   else start().catch((e) => { console.error('Bot failed to start:', e); process.exit(1); });
 }
-module.exports = { salesSummary, salesContext, loadOrders };
+module.exports = { salesSummary, salesContext, loadOrders, saveOrders, parseOrder, reportGroup, saveReportGroup };

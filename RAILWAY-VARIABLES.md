@@ -25,8 +25,13 @@ Notes:
 
 ## Leave blank for now
 
-- `TEST_GROUP_JID` — fill after Chicha joins the group, from the group JID in the logs.
+- `TEST_GROUP_JID` — no longer needed. Chicha now learns the group by itself: the first group Saketh or Shashi talk in becomes the group for the morning goal, 2-hour reports and evening close. You can still set it to lock Chicha to one group only.
 - `PHONEPE_MERCHANT_ID`, `PHONEPE_STORE_ID`, `PHONEPE_SALT_KEY`, `PHONEPE_SALT_INDEX` — PhonePe phase, after the group test works. Nothing to add yet.
+
+## Orders are saved now (fixed 2026-12-11 evening)
+
+- Shashi or Saketh write in the group or DM: `order: Ramesh, 4 idly, 1 pulao` — Chicha saves it and replies with the running total for today. Before this fix Chicha only chatted about orders and forgot them, so every count stayed at 0.
+- Orders are saved in the Volume at `/app/auth_info_baileys/orders.json`, so they survive redeploys like the login does. `orders.json` and `group.json` are git-ignored — customer data never goes to GitHub.
 
 ## Also add — Volume (so Chicha stays logged in)
 
